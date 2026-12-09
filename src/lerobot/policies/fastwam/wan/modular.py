@@ -1076,6 +1076,8 @@ class FastWAM(torch.nn.Module):
         loss_lambda_video: float = 1.0,
         loss_lambda_action: float = 1.0,
         world_model_only_conditioning: bool = False,
+        proprio_dropout_prob: float = 0.0,
+        proprio_noise_std: float = 0.0,
     ):
         super().__init__()
         self.mot = mot
@@ -1083,6 +1085,10 @@ class FastWAM(torch.nn.Module):
         # never receives a text/proprioceptive context; it reads all conditioning through
         # the video backbone's fused representations.
         self.world_model_only_conditioning = bool(world_model_only_conditioning)
+        self.proprio_dropout_prob = float(proprio_dropout_prob)
+        if float(proprio_noise_std) < 0.0:
+            raise ValueError(f"`proprio_noise_std` must be non-negative, got {proprio_noise_std!r}.")
+        self.proprio_noise_std = float(proprio_noise_std)
         # `video_expert` / `action_expert` are the very same module objects as
         # `mot.mixtures["video"]` / `["action"]`, and `dit` is an alias of `mot`. Registering
         # them as submodules too would give every expert tensor three names in `state_dict()`
@@ -1164,9 +1170,12 @@ class FastWAM(torch.nn.Module):
         model_id: str = "Wan-AI/Wan2.2-TI2V-5B",
         tokenizer_model_id: str = WAN_T5_TOKENIZER,
         text_encoder_model_id: str = WAN22_DIFFUSERS_MODEL_ID,
+        vae_model_id: str = WAN22_DIFFUSERS_MODEL_ID,
         tokenizer_max_len: int = 512,
         load_text_encoder: bool = True,
         proprio_dim: int | None = None,
+        proprio_dropout_prob: float = 0.0,
+        proprio_noise_std: float = 0.0,
         video_dit_config: dict[str, Any] | None = None,
         action_dit_config: dict[str, Any] | None = None,
         mot_checkpoint_mixed_attn: bool = True,
@@ -1208,7 +1217,7 @@ class FastWAM(torch.nn.Module):
             mot_checkpoint_mixed_attn=mot_checkpoint_mixed_attn,
         )
 
-        vae = load_pretrained_wan_vae(torch_dtype=torch_dtype, device=device)
+        vae = load_pretrained_wan_vae(model_id=vae_model_id, torch_dtype=torch_dtype, device=device)
         text_encoder = (
             load_pretrained_wan_text_encoder(
                 model_id=text_encoder_model_id, torch_dtype=torch_dtype, device=device
@@ -1227,6 +1236,8 @@ class FastWAM(torch.nn.Module):
             tokenizer=tokenizer,
             text_dim=int(video_dit_config["text_dim"]),
             proprio_dim=proprio_dim,
+            proprio_dropout_prob=proprio_dropout_prob,
+            proprio_noise_std=proprio_noise_std,
             device=device,
             torch_dtype=torch_dtype,
             video_train_shift=video_train_shift,
@@ -1296,10 +1307,21 @@ class FastWAM(torch.nn.Module):
             raise ValueError(f"`proprio` must be 2D [B, D], got shape {tuple(proprio.shape)}")
         if self.proprio_dim is None or proprio.shape[1] != self.proprio_dim:
             raise ValueError(f"`proprio` last dim must be {self.proprio_dim}, got {proprio.shape[1]}")
-        proprio_token = self.proprio_encoder(
-            proprio.to(device=self.device, dtype=context.dtype).unsqueeze(1)
-        ).to(dtype=context.dtype)  # [B, 1, D]
-        proprio_mask = torch.ones((context_mask.shape[0], 1), dtype=torch.bool, device=context_mask.device)
+        proprio_input = proprio.to(device=self.device, dtype=context.dtype)
+        if self.training and self.proprio_noise_std > 0.0:
+            proprio_input = proprio_input + torch.randn_like(proprio_input) * self.proprio_noise_std
+        proprio_token = self.proprio_encoder(proprio_input.unsqueeze(1)).to(dtype=context.dtype)  # [B, 1, D]
+        if self.training and self.proprio_dropout_prob > 0.0:
+            keep_mask = (
+                torch.rand((context_mask.shape[0], 1), device=context_mask.device)
+                >= self.proprio_dropout_prob
+            )
+            # Keep `proprio_encoder` in the autograd/FSDP2 graph with zeroed contribution while
+            # masking out its cross-attention key so attention weight is strictly 0.0.
+            proprio_token = proprio_token * keep_mask.unsqueeze(-1).to(dtype=proprio_token.dtype)
+            proprio_mask = keep_mask
+        else:
+            proprio_mask = torch.ones((context_mask.shape[0], 1), dtype=torch.bool, device=context_mask.device)
         return (
             torch.cat([context, proprio_token], dim=1),
             torch.cat([context_mask, proprio_mask], dim=1),

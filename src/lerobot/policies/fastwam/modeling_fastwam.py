@@ -81,6 +81,7 @@ class FastWAMPolicy(PreTrainedPolicy):
         config.validate_features()
         self.config = config
         self.dataset_stats = dataset_stats
+        self._train_prompt_cache: dict[str, tuple[Tensor, Tensor]] = {}
         self.model = self._build_core_model(config)
         if config.freeze_video_expert and getattr(self.model, "video_expert", None) is not None:
             # Freeze the ~5B Wan video expert; get_optim_params filters on requires_grad,
@@ -249,6 +250,31 @@ class FastWAMPolicy(PreTrainedPolicy):
             self._cached_context_mask = context_mask
         return self._cached_context, self._cached_context_mask
 
+    def _encode_training_prompts_cached(self, prompt: Any) -> tuple[Tensor, Tensor]:
+        """Encode training prompts with a bounded per-string cache.
+
+        The UMT5-XXL text encoder is strictly frozen and deterministic; caching unique
+        prompts avoids recomputing a 5B CPU text encoder on every micro-batch.
+        """
+        prompts = [prompt] if isinstance(prompt, str) else list(prompt)
+        cache = self._train_prompt_cache
+        missing = list(dict.fromkeys(p for p in prompts if p not in cache))
+        if missing:
+            ctx_new, mask_new = self.model.encode_prompt(missing)
+            if len(cache) + len(missing) > 512:
+                cache.clear()
+            for idx, text in enumerate(missing):
+                cache[text] = (ctx_new[idx].detach().cpu(), mask_new[idx].detach().cpu())
+        target_device = getattr(self.model, "device", None)
+        if target_device is None:
+            try:
+                target_device = next(self.model.parameters()).device
+            except StopIteration:
+                target_device = torch.device("cpu")
+        context = torch.stack([cache[p][0] for p in prompts], dim=0).to(device=target_device)
+        context_mask = torch.stack([cache[p][1] for p in prompts], dim=0).to(device=target_device)
+        return context, context_mask
+
     def _batch_to_training_sample(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
         """Adapt a standard LeRobot batch to the FastWAM-native sample that
         `FastWAM.build_inputs` consumes (`video`, `action`, `context`/`context_mask`,
@@ -265,6 +291,15 @@ class FastWAMPolicy(PreTrainedPolicy):
         sample = dict(batch)
         if "video" not in sample:
             sample["video"] = _stack_video_from_images(batch, self.config)
+        if "image_is_pad" not in sample:
+            image_keys = sorted(
+                k for k in batch if k.startswith("observation.images.") and not k.endswith("_is_pad")
+            )
+            pad_tensors = [batch[f"{k}_is_pad"] for k in image_keys if f"{k}_is_pad" in batch]
+            if pad_tensors:
+                sample["image_is_pad"] = torch.stack(
+                    [t.to(dtype=torch.bool) for t in pad_tensors], dim=0
+                ).any(dim=0)
         if "context" not in sample or "context_mask" not in sample:
             prompt = _prompt_from_batch(batch=batch, config=self.config)
             if prompt is None:
@@ -272,13 +307,19 @@ class FastWAMPolicy(PreTrainedPolicy):
                     "FastWAM training requires a `task`/`prompt` to encode text context, "
                     "or precomputed `context`/`context_mask` in the batch."
                 )
-            sample["context"], sample["context_mask"] = self.model.encode_prompt(prompt)
-        if self.config.proprio_dim is not None and "proprio" not in sample:
+            sample["context"], sample["context_mask"] = self._encode_training_prompts_cached(prompt)
+        if (
+            self.config.proprio_dim is not None
+            and self.config.pass_proprio_to_backbone
+            and "proprio" not in sample
+        ):
             state = sample.get(OBS_STATE)
             if state is not None:
                 # LeRobot gives a single-step state [B, D]; build_inputs expects
                 # per-frame [B, T, D] and uses frame 0, so add a T=1 axis.
                 sample["proprio"] = state.unsqueeze(1) if state.ndim == 2 else state
+        elif not self.config.pass_proprio_to_backbone:
+            sample.pop("proprio", None)
         return sample
 
     def forward(self, batch: dict[str, Tensor], reduction: str = "mean") -> tuple[Tensor, dict[str, Any]]:
@@ -445,14 +486,14 @@ class FastWAMPolicy(PreTrainedPolicy):
             video_expert=video_expert,
             action_expert=action_expert,
             mot=mot,
-            vae=load_pretrained_wan_vae(torch_dtype=dtype, device=device),
+            vae=load_pretrained_wan_vae(model_id=config.vae_model_id, torch_dtype=dtype, device=device),
             text_encoder=text_encoder,
             text_encoder_device=config.text_encoder_device,
             tokenizer=build_wan_tokenizer(
                 model_id=config.tokenizer_model_id, tokenizer_max_len=config.tokenizer_max_len
             ),
             text_dim=int(video_dit_config["text_dim"]),
-            proprio_dim=config.proprio_dim,
+            proprio_dim=config.proprio_dim if config.pass_proprio_to_backbone else None,
             device=device,
             torch_dtype=dtype,
             video_train_shift=float(config.video_scheduler["train_shift"]),
@@ -464,6 +505,8 @@ class FastWAMPolicy(PreTrainedPolicy):
             loss_lambda_video=float(config.loss["lambda_video"]),
             loss_lambda_action=float(config.loss["lambda_action"]),
             world_model_only_conditioning=config.world_model_only_conditioning,
+            proprio_dropout_prob=config.proprio_dropout_prob,
+            proprio_noise_std=config.proprio_noise_std,
         )
 
 
@@ -491,7 +534,9 @@ def _batch_to_infer_kwargs(batch: dict[str, Tensor], config: FastWAMConfig) -> d
         "prompt": _prompt_from_batch(batch=batch, config=config),
         "input_image": _input_image_from_batch(batch, config),
         "action_horizon": config.action_horizon,
-        "proprio": batch.get("proprio", batch.get(OBS_STATE)),
+        "proprio": (
+            batch.get("proprio", batch.get(OBS_STATE)) if config.pass_proprio_to_backbone else None
+        ),
         "context": batch.get("context"),
         "context_mask": batch.get("context_mask"),
         "negative_prompt": batch.get("negative_prompt", config.negative_prompt),

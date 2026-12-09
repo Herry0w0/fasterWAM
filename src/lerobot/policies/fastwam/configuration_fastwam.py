@@ -229,6 +229,7 @@ class FastWAMConfig(PreTrainedConfig):
     # Filled in at runtime from dataset metadata by `make_policy`; used to build the exclude mask.
     action_feature_names: list[str] | None = None
     model_id: str = WAN22_MODEL_ID
+    vae_model_id: str = WAN22_DIFFUSERS_MODEL_ID
     tokenizer_model_id: str = WAN_T5_TOKENIZER_ID
     text_encoder_model_id: str = WAN22_DIFFUSERS_MODEL_ID
     base_model_id: str | None = FASTWAM_BASE_MODEL_ID
@@ -246,6 +247,14 @@ class FastWAMConfig(PreTrainedConfig):
     lite_kv_fusion: bool = False
     retracted_1d_rope: bool = False
     world_model_only_conditioning: bool = False
+    # Anti-shortcut controls: allow keeping `observation.state` for external relative-action
+    # anchoring (`use_relative_actions=True`) while injecting Gaussian noise into, dropping,
+    # or severing proprioception fed to the neural network backbone (`WanVideoDiT`).
+    pass_proprio_to_backbone: bool = True
+    proprio_dropout_prob: float = 0.0
+    proprio_noise_std: float = 0.0
+    # Convenience flag synced into `video_dit_config["action_conditioned"]` when set.
+    video_action_conditioned: bool | None = None
     return_predicted_video: bool = False
     dtype: torch.dtype | None = torch.bfloat16
 
@@ -308,8 +317,28 @@ class FastWAMConfig(PreTrainedConfig):
         self.input_features = _coerce_policy_features(self.input_features)
         self.output_features = _coerce_policy_features(self.output_features)
         self.toggle_action_dimensions = [int(dim) for dim in self.toggle_action_dimensions]
-        self.video_dit_config = self.video_dit_config or default_video_dit_config(self.action_dim)
-        self.action_dit_config = self.action_dit_config or default_action_dit_config(self.action_dim)
+        if not 0.0 <= float(self.proprio_dropout_prob) <= 1.0:
+            raise ValueError(
+                f"`proprio_dropout_prob` must be in [0.0, 1.0], got {self.proprio_dropout_prob!r}."
+            )
+        self.proprio_dropout_prob = float(self.proprio_dropout_prob)
+        if float(self.proprio_noise_std) < 0.0:
+            raise ValueError(
+                f"`proprio_noise_std` must be non-negative, got {self.proprio_noise_std!r}."
+            )
+        self.proprio_noise_std = float(self.proprio_noise_std)
+        self.video_dit_config = {
+            **default_video_dit_config(self.action_dim),
+            **(self.video_dit_config or {}),
+        }
+        self.action_dit_config = {
+            **default_action_dit_config(self.action_dim),
+            **(self.action_dit_config or {}),
+        }
+        self.video_dit_config["action_dim"] = self.action_dim
+        self.action_dit_config["action_dim"] = self.action_dim
+        if self.video_action_conditioned is not None:
+            self.video_dit_config["action_conditioned"] = bool(self.video_action_conditioned)
         self.video_dit_config["fp32_attention"] = bool(self.fp32_attention)
         self.action_dit_config["fp32_attention"] = bool(self.fp32_attention)
         self.video_dit_config["use_gradient_checkpointing"] = bool(self.use_gradient_checkpointing)
@@ -341,8 +370,38 @@ class FastWAMConfig(PreTrainedConfig):
                     type=FeatureType.STATE,
                     shape=(self.proprio_dim,),
                 )
+        else:
+            # Reconcile inherited features when overriding embodiment dims / image_size on top of a
+            # pretrained checkpoint config (e.g. `--policy.path=fastwam_base --policy.action_dim=16
+            # --policy.image_size=[224,672]`), while keeping explicit 0-camera configs rejected.
+            vis_keys = [k for k, ft in self.input_features.items() if ft.type is FeatureType.VISUAL]
+            if vis_keys:
+                height, width = self.image_size
+                cur_widths = [int(self.input_features[k].shape[2]) for k in vis_keys]
+                cur_heights = [int(self.input_features[k].shape[1]) for k in vis_keys]
+                if any(h != height for h in cur_heights) or sum(cur_widths) != width:
+                    if width % len(vis_keys) == 0:
+                        per_w = width // len(vis_keys)
+                        for k in vis_keys:
+                            self.input_features[k] = PolicyFeature(
+                                type=FeatureType.VISUAL, shape=(3, height, per_w)
+                            )
+                    else:
+                        for k in vis_keys:
+                            self.input_features.pop(k, None)
+                        self.input_features["observation.images.image"] = PolicyFeature(
+                            type=FeatureType.VISUAL, shape=(3, height, width)
+                        )
+                if self.proprio_dim is None:
+                    self.input_features.pop(OBS_STATE, None)
+                else:
+                    self.input_features[OBS_STATE] = PolicyFeature(
+                        type=FeatureType.STATE, shape=(self.proprio_dim,)
+                    )
         if self.output_features is None:
             self.output_features = {ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(self.action_dim,))}
+        elif ACTION in self.output_features and tuple(self.output_features[ACTION].shape) != (self.action_dim,):
+            self.output_features[ACTION] = PolicyFeature(type=FeatureType.ACTION, shape=(self.action_dim,))
         self.validate_features()
         if self.pretrained_path or self.use_peft or not self.base_model_id:
             return
@@ -462,6 +521,14 @@ class FastWAMConfig(PreTrainedConfig):
                 f"`action_horizon` ({self.action_horizon}) must be divisible by the number of "
                 f"video transitions ({(self.num_video_frames - 1) // self.action_video_freq_ratio})."
             )
+        if self.video_dit_config is not None and self.video_dit_config.get("action_conditioned", False):
+            num_latent_groups = (self.model_video_frames - 1) // 4
+            if num_latent_groups <= 0 or self.action_horizon % num_latent_groups != 0:
+                raise ValueError(
+                    f"`action_conditioned=True` requires `action_horizon` ({self.action_horizon}) "
+                    f"to be divisible by Wan VAE latent groups ({num_latent_groups}, derived from "
+                    f"model_video_frames={self.model_video_frames})."
+                )
         if not self.image_features:
             raise ValueError("FastWAM requires at least one image feature.")
         if self.action_feature is None:

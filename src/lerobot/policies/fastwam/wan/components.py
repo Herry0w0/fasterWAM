@@ -114,10 +114,40 @@ def build_wan_tokenizer(*, model_id: str = WAN_T5_TOKENIZER, tokenizer_max_len: 
     return WanTokenizer(name=model_id, seq_len=int(tokenizer_max_len))
 
 
-def load_pretrained_wan_vae(*, torch_dtype: torch.dtype, device: str) -> WanVideoVAE38:
-    """Load real Wan2.2 VAE weights from the diffusers repo (offline base creation)."""
+def _resolve_local_or_hub_subfolder(
+    model_id: str, subfolder: str | None
+) -> tuple[str, str | None, str | None]:
+    """Resolve `(repo_id, revision, subfolder)` supporting both Hub IDs and local directories.
+
+    When `model_id` points directly to a local component directory (e.g. `.../vae` containing
+    `config.json` without a nested `vae/` directory), `subfolder` is cleared to `None`.
+    """
+    repo_id, revision = split_hub_reference(model_id)
+    local_dir = Path(repo_id).expanduser()
+    if local_dir.is_dir():
+        resolved_dir = str(local_dir.resolve())
+        if subfolder is not None and not (local_dir / subfolder).is_dir() and (local_dir / "config.json").is_file():
+            return resolved_dir, None, None
+        return resolved_dir, None, subfolder
+    return repo_id, revision, subfolder
+
+
+def load_pretrained_wan_vae(
+    *,
+    model_id: str = WAN22_DIFFUSERS_MODEL_ID,
+    subfolder: str | None = "vae",
+    torch_dtype: torch.dtype,
+    device: str,
+) -> WanVideoVAE38:
+    """Load real Wan2.2 VAE weights from a Diffusers repo or local directory."""
     require_package("diffusers", extra="fastwam")
-    vae = AutoencoderKLWan.from_pretrained(WAN22_DIFFUSERS_MODEL_ID, subfolder="vae", torch_dtype=torch_dtype)
+    repo_id, revision, resolved_subfolder = _resolve_local_or_hub_subfolder(model_id, subfolder)
+    kwargs: dict[str, Any] = {"torch_dtype": torch_dtype}
+    if resolved_subfolder is not None:
+        kwargs["subfolder"] = resolved_subfolder
+    if revision is not None:
+        kwargs["revision"] = revision
+    vae = AutoencoderKLWan.from_pretrained(repo_id, **kwargs)
     return WanVideoVAE38(dtype=torch_dtype, device=device, pretrained=vae)
 
 
@@ -128,16 +158,19 @@ def load_pretrained_wan_text_encoder(
     torch_dtype: torch.dtype,
     device: str,
 ) -> WanTextEncoder:
-    """Load UMT5-XXL encoder weights (defaults to the Wan2.2 diffusers repo).
+    """Load UMT5-XXL encoder weights (defaults to the Wan2.2 diffusers repo or a local dir).
 
     Must stay compatible with the tokenizer (see `build_wan_tokenizer`): the encoder's
     embedding table is indexed by the tokenizer's vocabulary.
     """
     require_package("transformers", extra="fastwam")
-    repo_id, revision = split_hub_reference(model_id)
-    encoder = UMT5EncoderModel.from_pretrained(
-        repo_id, subfolder=subfolder, torch_dtype=torch_dtype, revision=revision
-    )
+    repo_id, revision, resolved_subfolder = _resolve_local_or_hub_subfolder(model_id, subfolder)
+    kwargs: dict[str, Any] = {"torch_dtype": torch_dtype}
+    if resolved_subfolder is not None:
+        kwargs["subfolder"] = resolved_subfolder
+    if revision is not None:
+        kwargs["revision"] = revision
+    encoder = UMT5EncoderModel.from_pretrained(repo_id, **kwargs)
     return WanTextEncoder(dtype=torch_dtype, device=device, pretrained=encoder)
 
 
